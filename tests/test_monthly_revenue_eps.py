@@ -112,3 +112,63 @@ def test_enrich_latest_monthly_revenue_eps_uses_company_par_value() -> None:
     assert records[0]["eps_estimate_meta"]["par_value_source"] == (
         "company_basic_info:普通股每股面額"
     )
+
+
+def test_uses_financial_report_when_finlab_quarter_is_incomplete() -> None:
+    record = {
+        "event_type": "monthly_revenue", "company_id": "6770",
+        "data_month": "115/10", "monthly_revenue": "8000000",
+    }
+    report = {
+        "company_id": "6770", "quarter": "2026Q3", "single_quarter_eps": 1.3,
+        "single_quarter_revenue_k": 20000000, "metrics": {"eps": 5.42, "revenue_k": 52000000},
+    }
+    frame = pd.DataFrame({"6770": [pd.NA]}, index=["2026-Q3"])
+    inputs = FinlabMonthlyRevenueInputs(
+        monthly_revenue_billion=pd.DataFrame(), previous_eps=frame.copy(),
+        capital_billion=frame.copy(), net_margin_percent=frame.copy(),
+        par_value=pd.DataFrame({"普通股每股面額": [10]}, index=["6770"]), fetched_at="",
+    )
+    result = enrich_latest_monthly_revenue_eps([record], inputs, [report])
+    assert result["financial_report_estimate_count"] == 1
+    assert record["estimated_eps"] == "1.560"
+    assert record["previous_quarter_eps"] == "1.300"
+    assert record["estimated_eps_qoq_percent"] == "20.00"
+    assert record["eps_estimate_meta"]["finlab_skip_reason"] == "missing_previous_eps"
+
+    inputs.previous_eps.at["2026-Q3", "6770"] = 1.28
+    inputs.capital_billion.at["2026-Q3", "6770"] = 400
+    inputs.net_margin_percent.at["2026-Q3", "6770"] = 20
+    result = enrich_latest_monthly_revenue_eps([record], inputs, [report])
+    assert result["financial_report_estimate_count"] == 0
+    assert record["estimated_eps"] == "1.200"
+    assert record["previous_quarter_eps"] == "1.280"
+    assert "finlab_skip_reason" not in record["eps_estimate_meta"]
+
+
+def test_report_fallback_uses_complete_periods_from_older_caches() -> None:
+    record = {
+        "event_type": "monthly_revenue", "company_id": "6770", "data_month": "116/02",
+        "monthly_revenue": "900", "previous_month_revenue": "700",
+    }
+    reports = [
+        {"company_id": "6770", "quarter": "2026Q4", "single_quarter_eps": 0, "metrics": {"revenue_k": 5000}},
+        {"company_id": "6770", "quarter": "2026Q3", "metrics": {"revenue_k": 3000}},
+    ]
+    enrich_latest_monthly_revenue_eps([record], None, reports)
+    assert record["estimated_eps"] == "0.000"
+    assert record["estimated_eps_qoq_percent"] == ""
+    assert record["eps_estimate_meta"]["previous_quarter_revenue_k"] == 2000
+    assert record["eps_estimate_meta"]["estimated_quarter_revenue_billion"] == "0.0240"
+
+    # A prior-year or different company's report cannot fill an incomplete Q4.
+    latest = {**record, "data_month": "116/03"}
+    for key in ("estimated_eps", "previous_quarter_eps", "estimated_eps_qoq_percent", "eps_estimate_meta"):
+        latest.pop(key)
+    result = enrich_latest_monthly_revenue_eps([latest], None, reports)
+    assert result["skipped_reasons"] == {"missing_quarter_month_revenue": 1}
+    january = {**latest, "data_month": "116/01"}
+    for wrong_report in (dict(reports[1], quarter="2025Q3"), dict(reports[1], company_id="1234")):
+        result = enrich_latest_monthly_revenue_eps([january], None, [reports[0], wrong_report])
+        assert result["enriched_count"] == 0
+        assert "estimated_eps" not in january

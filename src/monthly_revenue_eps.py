@@ -15,6 +15,8 @@ from typing import Any
 
 import pandas as pd
 
+from financial_report_finlab import normalize_quarter, record_metric
+
 
 FINLAB_TOKEN_ENV = "FINLAB_TOKEN"
 FINLAB_CACHE_TTL_SECONDS_ENV = "TWSE_DASHBOARD_FINLAB_CACHE_TTL_SECONDS"
@@ -49,7 +51,7 @@ def current_utc_iso() -> str:
 
 
 def parse_float(value: Any) -> float | None:
-    if value in (None, ""):
+    if value is None:
         return None
     try:
         number = float(str(value).replace(",", "").replace("%", "").strip())
@@ -312,45 +314,12 @@ def selected_latest_revenue_records(
     return selected
 
 
-def calculate_estimate_for_company(
-    *,
+def finlab_estimate(
     company_id: str,
-    latest_period: tuple[int, int],
-    latest_record: dict[str, Any],
+    previous_quarter: str,
+    quarter_revenue: float,
     inputs: FinlabMonthlyRevenueInputs,
-) -> tuple[dict[str, Any] | None, str]:
-    year, month = latest_period
-    revenue_frame = inputs.monthly_revenue_billion
-    if company_id not in revenue_frame.columns:
-        return None, "missing_finlab_monthly_revenue_column"
-
-    current_revenue_date = finlab_revenue_index_for_month(revenue_frame.index, year, month)
-    if current_revenue_date not in revenue_frame.index:
-        revenue_frame.loc[current_revenue_date] = pd.NA
-        revenue_frame.sort_index(inplace=True)
-
-    latest_revenue = parse_float(latest_record.get("monthly_revenue"))
-    if latest_revenue is None:
-        return None, "missing_latest_monthly_revenue"
-    revenue_frame.at[current_revenue_date, company_id] = latest_revenue / 100000
-
-    revenue_values: list[float] = []
-    used_revenue_dates: list[str] = []
-    for revenue_year, revenue_month in quarter_months_through(year, month):
-        revenue_date = finlab_revenue_index_for_month(
-            revenue_frame.index,
-            revenue_year,
-            revenue_month,
-        )
-        if revenue_date not in revenue_frame.index:
-            return None, "missing_quarter_month_revenue"
-        revenue_value = parse_float(revenue_frame.at[revenue_date, company_id])
-        if revenue_value is None:
-            return None, "missing_quarter_month_revenue"
-        revenue_values.append(revenue_value)
-        used_revenue_dates.append(revenue_date.date().isoformat())
-
-    previous_quarter = previous_quarter_label(year, month)
+) -> tuple[tuple[float, float, dict[str, Any]] | None, str]:
     if (
         company_id not in inputs.previous_eps.columns
         or company_id not in inputs.capital_billion.columns
@@ -379,12 +348,104 @@ def calculate_estimate_for_company(
     if par_value in (None, 0):
         return None, "missing_or_zero_par_value"
 
+    estimated_eps = quarter_revenue * (net_margin_percent / 100) / capital_billion * par_value
+    meta = {
+        "source": "FinLab + crawler monthly revenue",
+        "previous_quarter_net_margin_percent": format_number(net_margin_percent, 6),
+        "previous_quarter_capital_billion": format_number(capital_billion, 4),
+        "par_value": format_number(par_value, 4),
+        "par_value_source": f"{DEFAULT_PAR_VALUE_DATASET}:{PAR_VALUE_COLUMN}",
+        "eps_denominator_method": "capital_billion_times_par_value",
+    }
+    return (estimated_eps, previous_eps, meta), "ok"
+
+
+def report_eps_and_revenue(
+    reports: list[dict[str, Any]],
+    quarter: str,
+) -> dict[str, tuple[float, float]]:
+    """Index single-quarter EPS and revenue in NT$ thousands, newest reports first."""
+    quarter = normalize_quarter(quarter)
+    preceding_ytd: dict[str, float] = {}
+    if not quarter.endswith("Q1"):
+        preceding_quarter = quarter[:-1] + str(int(quarter[-1]) - 1)
+        for report in reports:
+            if normalize_quarter(report.get("quarter")) == preceding_quarter:
+                revenue = record_metric(report, "revenue_k")
+                if revenue is not None:
+                    preceding_ytd.setdefault(str(report.get("company_id") or "").strip(), revenue)
+
+    basis: dict[str, tuple[float, float]] = {}
+    for report in reports:
+        if normalize_quarter(report.get("quarter")) != quarter:
+            continue
+        code = str(report.get("company_id") or "").strip()
+        eps = parse_float(report.get("single_quarter_eps"))
+        revenue = parse_float(report.get("single_quarter_revenue_k"))
+        if eps is None and quarter.endswith("Q1"):
+            eps = record_metric(report, "eps")
+        if revenue is None:  # Older report caches only stored YTD revenue.
+            ytd = record_metric(report, "revenue_k")
+            prior = 0 if quarter.endswith("Q1") else preceding_ytd.get(code)
+            if ytd is not None and prior is not None:
+                revenue = ytd - prior
+        if eps is not None and revenue is not None and revenue > 0:
+            basis.setdefault(code, (eps, revenue))
+    return basis
+
+
+def calculate_estimate_for_company(
+    company_id: str,
+    latest_period: tuple[int, int],
+    monthly_records: dict[tuple[int, int], dict[str, dict[str, Any]]],
+    revenue_dates: dict[tuple[int, int], pd.Timestamp],
+    inputs: FinlabMonthlyRevenueInputs | None,
+    report_basis: tuple[float, float] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    year, month = latest_period
+    latest_record = monthly_records[latest_period][company_id]
+    revenue_values = []
+    for period, revenue_date in revenue_dates.items():
+        revenue = None
+        if period != latest_period and inputs is not None:
+            frame = inputs.monthly_revenue_billion
+            if revenue_date in frame.index and company_id in frame.columns:
+                revenue = parse_float(frame.at[revenue_date, company_id])
+        if revenue is None:
+            record = monthly_records[period].get(company_id, {})
+            revenue_k = parse_float(record.get("monthly_revenue"))
+            if revenue_k is None and period == (year, month - 1):
+                revenue_k = parse_float(latest_record.get("previous_month_revenue"))
+            if revenue_k is None:
+                if period == latest_period:
+                    return None, "missing_latest_monthly_revenue"
+                return None, "missing_quarter_month_revenue"
+            revenue = revenue_k / 100000
+        revenue_values.append(revenue)
+
     known_month_count = len(revenue_values)
     ratio = 3 / known_month_count
     partial_quarter_revenue_billion = sum(revenue_values)
     estimated_quarter_revenue_billion = partial_quarter_revenue_billion * ratio
-    net_margin_ratio = net_margin_percent / 100
-    estimated_eps = estimated_quarter_revenue_billion * net_margin_ratio / capital_billion * par_value
+    previous_quarter = previous_quarter_label(year, month)
+    estimate, reason = None, "missing_finlab_inputs"
+    if inputs is not None:
+        estimate, reason = finlab_estimate(
+            company_id, previous_quarter, estimated_quarter_revenue_billion, inputs
+        )
+    if estimate is not None:
+        estimated_eps, previous_eps, meta = estimate
+    elif report_basis is not None:
+        previous_eps, previous_revenue_k = report_basis
+        estimated_eps = previous_eps * (estimated_quarter_revenue_billion * 100000 / previous_revenue_k)
+        meta = {
+            "source": "Financial report + monthly revenue",
+            "eps_denominator_method": "previous_quarter_eps_scaled_by_revenue",
+            "previous_quarter_revenue_k": previous_revenue_k,
+            "finlab_skip_reason": reason,
+        }
+    else:
+        return None, reason
     estimated_qoq = None if previous_eps == 0 else (estimated_eps / previous_eps - 1) * 100
 
     return {
@@ -392,11 +453,11 @@ def calculate_estimate_for_company(
         "previous_quarter_eps": format_number(previous_eps, 3),
         "estimated_eps_qoq_percent": format_number(estimated_qoq, 2),
         "eps_estimate_meta": {
-            "source": "FinLab + crawler monthly revenue",
+            **meta,
             "target_quarter": target_quarter_label(year, month),
             "previous_quarter": previous_quarter,
-            "finlab_revenue_date": current_revenue_date.date().isoformat(),
-            "used_revenue_dates": used_revenue_dates,
+            "finlab_revenue_date": revenue_dates[latest_period].date().isoformat() if inputs else None,
+            "used_revenue_dates": [date.date().isoformat() for date in revenue_dates.values()],
             "known_month_count": known_month_count,
             "ratio": format_number(ratio, 3),
             "partial_quarter_revenue_billion": format_number(
@@ -407,21 +468,14 @@ def calculate_estimate_for_company(
                 estimated_quarter_revenue_billion,
                 4,
             ),
-            "previous_quarter_net_margin_percent": format_number(
-                net_margin_percent,
-                6,
-            ),
-            "previous_quarter_capital_billion": format_number(capital_billion, 4),
-            "par_value": format_number(par_value, 4),
-            "par_value_source": f"{DEFAULT_PAR_VALUE_DATASET}:{PAR_VALUE_COLUMN}",
-            "eps_denominator_method": "capital_billion_times_par_value",
         },
     }, "ok"
 
 
 def enrich_latest_monthly_revenue_eps(
     records: list[dict[str, Any]],
-    inputs: FinlabMonthlyRevenueInputs,
+    inputs: FinlabMonthlyRevenueInputs | None,
+    financial_reports: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     latest_period = latest_monthly_revenue_period(records)
     if latest_period is None:
@@ -433,20 +487,29 @@ def enrich_latest_monthly_revenue_eps(
             "skipped_reasons": {},
         }
 
-    latest_records_by_company = selected_latest_revenue_records(records, latest_period)
+    periods = quarter_months_through(*latest_period)
+    monthly_records = {period: selected_latest_revenue_records(records, period) for period in periods}
+    revenue_index = inputs.monthly_revenue_billion.index if inputs else pd.DatetimeIndex([])
+    revenue_dates = {period: finlab_revenue_index_for_month(revenue_index, *period) for period in periods}
+    report_basis = report_eps_and_revenue(financial_reports or [], previous_quarter_label(*latest_period))
     estimates_by_company: dict[str, dict[str, Any]] = {}
     skipped_reasons: Counter[str] = Counter()
-    for company_id, latest_record in latest_records_by_company.items():
+    report_estimate_count = 0
+    for company_id in monthly_records[latest_period]:
         estimate, reason = calculate_estimate_for_company(
             company_id=company_id,
             latest_period=latest_period,
-            latest_record=latest_record,
+            monthly_records=monthly_records,
+            revenue_dates=revenue_dates,
             inputs=inputs,
+            report_basis=report_basis.get(company_id),
         )
         if estimate is None:
             skipped_reasons[reason] += 1
             continue
         estimates_by_company[company_id] = estimate
+        if "finlab_skip_reason" in estimate["eps_estimate_meta"]:
+            report_estimate_count += 1
 
     latest_roc = f"{latest_period[0] - 1911:03d}/{latest_period[1]:02d}"
     enriched_count = 0
@@ -456,8 +519,9 @@ def enrich_latest_monthly_revenue_eps(
         if data_month_key(record.get("data_month")) != latest_period:
             continue
         company_id = str(record.get("company_id") or "").strip()
-        clear_eps_estimate_fields(record)
         estimate = estimates_by_company.get(company_id)
+        if inputs is not None or estimate is not None:
+            clear_eps_estimate_fields(record)
         if not estimate:
             continue
         record.update(estimate)
@@ -466,7 +530,8 @@ def enrich_latest_monthly_revenue_eps(
     return {
         "ok": True,
         "enabled": True,
-        "source": "FinLab + crawler monthly revenue",
+        "source": "FinLab / financial report + monthly revenue",
+        "financial_report_estimate_count": report_estimate_count,
         "latest_data_month": latest_roc,
         "target_quarter": target_quarter_label(*latest_period),
         "previous_quarter": previous_quarter_label(*latest_period),
@@ -482,22 +547,16 @@ def enrich_records_with_cached_finlab_eps(
     cache_file: Path,
     token: str,
     ttl_seconds: int = DEFAULT_FINLAB_CACHE_TTL_SECONDS,
+    financial_reports: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     inputs, finlab_status = load_finlab_inputs_with_cache(
         cache_file=cache_file,
         token=token,
         ttl_seconds=ttl_seconds,
     )
-    if inputs is None:
-        return {
-            "ok": False,
-            "enabled": bool(token),
-            "finlab": finlab_status,
-            "enriched_count": 0,
-            "skipped_count": 0,
-            "skipped_reasons": {},
-        }
-    enrichment = enrich_latest_monthly_revenue_eps(records, inputs)
+    enrichment = enrich_latest_monthly_revenue_eps(records, inputs, financial_reports)
+    if inputs is None and not enrichment["enriched_count"]:
+        enrichment.update(ok=False, enabled=bool(token))
     enrichment["finlab"] = finlab_status
     return enrichment
 

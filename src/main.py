@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import logging
 import os
 import re
 import shutil
@@ -1661,6 +1662,10 @@ def render_monthly_revenue_table(records: list[dict[str, Any]]) -> str:
             yoy_value = record_field_value(record, "yoy_percent", "本月增減百分比", "營業收入-去年同月增減(%)")
             ytd_yoy_value = record_field_value(record, "ytd_yoy_percent", "累計增減百分比", "累計營業收入-前期比較增減(%)")
             estimated_eps = monthly_eps_estimate_value(record, "estimated_eps")
+            estimate_meta = record.get("eps_estimate_meta") or {}
+            estimate_title = ""
+            if estimate_meta.get("eps_denominator_method") == "previous_quarter_eps_scaled_by_revenue":
+                estimate_title = ' title="財報估算：前季單季 EPS × 本季推估營收 ÷ 前季單季營收"'
             previous_quarter_eps = monthly_eps_estimate_value(record, "previous_quarter_eps")
             estimated_eps_qoq = monthly_eps_estimate_value(record, "estimated_eps_qoq_percent")
             current_gross_margin = record.get("financial_current_gross_margin_pct")
@@ -1683,7 +1688,7 @@ def render_monthly_revenue_table(records: list[dict[str, Any]]) -> str:
                   <td class="name-cell" data-label="名稱"{sort_value_attr(record.get("company_name", ""))}>{html.escape(str(record.get("company_name", "")))}</td>
                   <td class="time-cell" data-label="偵測時間"{sort_value_attr(event_sort_value(record))}>{html.escape(format_event_table_time(record))}</td>
                   <td class="metric-cell primary-metric" data-label="營收(M)"{sort_value_attr(metric_sort_value(revenue_value))}>{render_money_millions(revenue_value)}</td>
-                  <td class="metric-cell" data-label="EPS(估)"{sort_value_attr(metric_sort_value(estimated_eps))}>{render_fixed_metric(estimated_eps)}</td>
+                  <td class="metric-cell" data-label="EPS(估)"{estimate_title}{sort_value_attr(metric_sort_value(estimated_eps))}>{render_fixed_metric(estimated_eps)}</td>
                   <td class="metric-cell" data-label="前季EPS"{sort_value_attr(metric_sort_value(previous_quarter_eps))}>{render_fixed_metric(previous_quarter_eps)}</td>
                   <td data-label="EPS季增率(估)"{sort_value_attr(metric_sort_value(estimated_eps_qoq))}>{render_percent_value(estimated_eps_qoq)}</td>
                   <td data-label="當季毛利率"{sort_value_attr(metric_sort_value(current_gross_margin))}>{render_percent_value(current_gross_margin)}</td>
@@ -4227,12 +4232,20 @@ class DashboardServer:
     ) -> dict[str, Any]:
         if not self.monthly_revenue_eps_enabled:
             return {"ok": True, "enabled": False, "enriched_count": 0}
+        reports = []
+        try:
+            if self.financial_report_output_path.exists():
+                reports = self._load_offline_records(self.financial_report_output_path)
+                reports = sort_event_records(filter_records_by_listing_market(reports))
+        except (OSError, ValueError) as exc:
+            logging.warning("Could not load financial reports for EPS fallback: %s", exc)
         try:
             return enrich_records_with_cached_finlab_eps(
                 records,
                 cache_file=self.finlab_eps_cache_file,
                 token=env_finlab_token(),
                 ttl_seconds=self.finlab_eps_cache_ttl_seconds,
+                financial_reports=reports,
             )
         except Exception as exc:  # pragma: no cover - defensive live update guard.
             return {
