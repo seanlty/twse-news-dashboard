@@ -2,10 +2,10 @@ name: Dashboard scheduled updates
 
 on:
   schedule:
-    # GitHub cron is UTC; these cover 07:00-23:00 Asia/Taipei (UTC+8).
-    - cron: "*/5 23 * * *"
-    - cron: "*/5 0-14 * * *"
-    - cron: "0 15 * * *"
+    # UTC: every 15 minutes from 08:00 to 23:45 Asia/Taipei (UTC+8).
+    - cron: "*/15 0-15 * * *"
+    # Final round at 24:00 Asia/Taipei (00:00 the following day).
+    - cron: "0 16 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -24,25 +24,32 @@ jobs:
     steps:
       - name: Check Taipei monitoring window
         id: targets
+        env:
+          SCHEDULE_CRON: ${{ github.event.schedule }}
         shell: python
         run: |
           import os
           from datetime import datetime, time
           from zoneinfo import ZoneInfo
 
-          def should_update(now, manual):
+          def should_update(now, manual, scheduled_cron=""):
               local_minute = now.time().replace(second=0, microsecond=0, tzinfo=None)
-              in_window = time(7, 0) <= local_minute <= time(23, 0)
-              return manual or in_window
+              in_window = local_minute >= time(8, 0) or local_minute == time(0, 0)
+              # Let the final midnight round run even if GitHub starts it late.
+              midnight_round = scheduled_cron == "0 16 * * *"
+              return manual or in_window or midnight_round
 
           now = datetime.now(ZoneInfo("Asia/Taipei"))
+          scheduled_cron = os.environ.get("SCHEDULE_CRON", "")
           should_run = should_update(
               now,
               os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
+              scheduled_cron,
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"should_run={str(should_run).lower()}\n")
           print(f"taipei_now={now.isoformat(timespec='seconds')}")
+          print(f"scheduled_cron={scheduled_cron}")
           print(f"should_run={should_run}; target=railway")
 
   update:

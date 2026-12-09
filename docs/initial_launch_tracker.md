@@ -55,15 +55,14 @@ TWSE_DASHBOARD_UPDATE_TOKEN=<same-secret-token-as-zeabur>
 
 ## GitHub Actions Behavior
 
-The workflow is scheduled in UTC because GitHub Actions cron uses UTC, but the intended monitoring window is explicitly `07:00-23:00 Asia/Taipei`.
+The workflow uses UTC cron expressions for the intended monitoring window of `08:00-24:00 Asia/Taipei`, every 15 minutes, including the following day's `00:00` final round.
 
 Current schedule:
 
-- `*/5 23 * * *`: `07:00-07:55 Asia/Taipei`
-- `*/5 0-14 * * *`: `08:00-22:55 Asia/Taipei`
-- `0 15 * * *`: `23:00 Asia/Taipei`
+- `*/15 0-15 * * *`: `08:00-23:45 Asia/Taipei`, every 15 minutes
+- `0 16 * * *`: `24:00 Asia/Taipei` (the following day's `00:00`)
 
-The job also checks `Asia/Taipei` local time inside the workflow as a safety gate. It proceeds only during `07:00-23:00 Asia/Taipei`, or when manually triggered with `workflow_dispatch`.
+There are 65 scheduled rounds per monitoring day. The job also checks `Asia/Taipei` local time inside the workflow as a safety gate. It proceeds during `08:00-24:00 Asia/Taipei`, for the final midnight cron event even if delayed, or when manually triggered with `workflow_dispatch`.
 
 Endpoints called:
 
@@ -114,4 +113,4 @@ TWSE_DASHBOARD_SEED_CACHE_ON_START=0
 4. Deploy Zeabur and confirm `/health`.
 5. Run `dashboard-update.yml` manually once.
 6. Check `/api/news?tab=material-info`, `/api/news?tab=monthly-revenue`, and `/api/news?tab=financial-report`.
-7. Let the scheduled workflow run at least once inside `07:00-23:00 Asia/Taipei` and inspect logs.
+7. Let the scheduled workflow run at least once inside `08:00-24:00 Asia/Taipei` and inspect logs.

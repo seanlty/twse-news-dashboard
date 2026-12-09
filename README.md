@@ -102,7 +102,7 @@ python src/main.py enrich-cache data/raw/material_info_2026-06-01_2026-06-27.jso
 
 Deployment reminder: see `docs/deployment.md` before production setup.
 
-專案內已提供 GitHub Actions workflow：`.github/workflows/dashboard-update.yml`。GitHub cron 使用 UTC，但 workflow 已特別註記並轉換成 `07:00-23:00 Asia/Taipei`，每 5 分鐘依序打三個更新節點：
+專案內已提供 GitHub Actions workflow：`.github/workflows/dashboard-update.yml`。排程以 UTC 表示，對應台灣時間每天 `08:00-24:00 Asia/Taipei`，每 15 分鐘依序呼叫三個更新節點。`*/15 0-15 * * *` 對應 `08:00-23:45`，`0 16 * * *` 對應隔日 `00:00` 的最後一輪，共 65 個排程時間點。GitHub 排程可能延遲；零點最後一輪依觸發事件辨識，即使延遲至零點後仍會執行：
 
 ```powershell
 $env:TWSE_DASHBOARD_UPDATE_TOKEN="dev-token"

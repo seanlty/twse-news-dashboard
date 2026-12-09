@@ -101,13 +101,13 @@ TWSE_DASHBOARD_SEED_CACHE_ON_START=0
 
 ## Scheduler reminder
 
-When moving to production, run all update endpoints every 5 minutes during the active monitoring window:
+When moving to production, run all update endpoints every 15 minutes during the active monitoring window:
 
 ```text
-07:00-23:00 Asia/Taipei
+08:00-24:00 Asia/Taipei (including the following day's 00:00 final round)
 ```
 
-The repo includes `.github/workflows/dashboard-update.yml` for GitHub Actions. GitHub cron is UTC, so the workflow annotates the UTC-to-`Asia/Taipei` mapping and keeps an in-job `Asia/Taipei` safety gate. The scheduler calls:
+The repo includes `.github/workflows/dashboard-update.yml` for GitHub Actions. The UTC schedules are `*/15 0-15 * * *` (08:00-23:45 Taipei) and `0 16 * * *` (the following day's 00:00), giving 65 scheduled rounds per monitoring day. The in-job `Asia/Taipei` safety gate also recognizes the final midnight cron event, so that round is allowed even if GitHub starts it after midnight. The scheduler calls:
 
 - `POST /api/admin/update`
 - `POST /api/admin/update-monthly-revenue`
@@ -115,9 +115,9 @@ The repo includes `.github/workflows/dashboard-update.yml` for GitHub Actions. G
 
 A host cron or external cron service can still be used as a backup. The dashboard server already has a 300 second cooldown on `/api/admin/update`, so accidental repeated calls should not immediately hammer MOPS.
 
-### Railway-only schedule (2026-10-29)
+### Railway-only schedule (updated 2026-12-09)
 
-The Zeabur project has been deleted. Scheduled and manual runs now update **Railway only**, on the existing 07:00–23:00 Asia/Taipei schedule. This supersedes the earlier plan to update both platforms through November 30.
+The Zeabur project has been deleted. Scheduled and manual runs now update **Railway only**, every 15 minutes on the 08:00–24:00 Asia/Taipei schedule. This supersedes the earlier plan to update both platforms through November 30.
 
 Repository Actions secrets:
 
@@ -129,7 +129,7 @@ The GitHub secret `TWSE_RAILWAY_UPDATE_TOKEN` must match the Railway environment
 
 All three Railway update endpoints are attempted even if one fails. The job summary shows each HTTP status and outcome; raw API response bodies are not printed. A 200 response must also contain `ok: true` to count as successful. Degraded source results are reported as warnings.
 
-For a manual check, run **Dashboard scheduled updates** without additional inputs. Manual runs bypass the time-of-day gate. GitHub scheduled execution is best-effort and can be delayed or skipped, especially under load; the five-minute cron is not a guaranteed five-minute refresh interval.
+For a manual check, run **Dashboard scheduled updates** without additional inputs. Manual runs bypass the time-of-day gate. GitHub scheduled execution is best-effort and can be delayed or skipped, especially under load; the fifteen-minute cron is not a guaranteed fifteen-minute refresh interval.
 
 ### Material-information resilience and diagnostics
 
@@ -151,7 +151,7 @@ The monthly revenue cache update endpoint is `POST /api/admin/update-monthly-rev
 
 Monthly revenue scheduler direction:
 
-1. Run a cron, GitHub Actions schedule, or external cron service every 5 minutes during `07:00-23:00 Asia/Taipei`.
+1. Run a cron, GitHub Actions schedule, or external cron service every 15 minutes during `08:00-24:00 Asia/Taipei`, including the following day's `00:00` final round.
 2. Each scheduled call dynamically targets the previous calendar month as the revenue month. For example, calls during July 2026 target `2026/06` monthly revenue.
 3. First fetch MOPS `t21sc04_ifrs` monthly revenue summary for both `sii` and `otc`.
 4. If `sii` fails, use TWSE OpenAPI `https://openapi.twse.com.tw/v1/opendata/t187ap05_L` as the listed-company fallback.
@@ -178,7 +178,7 @@ The financial report cache update endpoint is `POST /api/admin/update-financial-
 
 Financial report scheduler direction:
 
-1. Run the endpoint in the same `07:00-23:00 Asia/Taipei` monitoring window as the other update endpoints.
+1. Run the endpoint every 15 minutes in the same `08:00-24:00 Asia/Taipei` monitoring window as the other update endpoints, including the following day's `00:00` final round.
 2. By default the target quarter is the previous completed calendar quarter. For example, calls during June 2026 target `2026Q1`; calls during July 2026 target `2026Q2`.
 3. The endpoint scans recent MOPS material-information query dates. Default lookback is `3` days and can be changed with `TWSE_DASHBOARD_FINANCIAL_REPORT_LOOKBACK_DAYS` or `?lookback_days=7`.
 4. MOPS query dates can include rows from adjacent announcement dates, so the updater filters by actual `spoke_date_roc` and de-duplicates by company/date/time/quarter/subject.

@@ -23,23 +23,27 @@ def workflow_script(job):
     return textwrap.dedent('\n'.join(lines))
 
 
-@pytest.mark.parametrize('timestamp,manual,expected', [
-    ('2026-10-29T06:59:59', False, False),
-    ('2026-10-29T07:00:00', False, True),
-    ('2026-10-29T23:00:00', False, True),
-    ('2026-10-29T23:00:59', False, True),
-    ('2026-10-29T23:01:00', False, False),
-    ('2026-11-30T07:00:00', False, True),
-    ('2026-12-01T07:00:00', False, True),
-    ('2026-10-29T01:00:00', True, True),
-    ('2026-12-01T01:00:00', True, True),
+@pytest.mark.parametrize('timestamp,manual,scheduled_cron,expected', [
+    ('2026-12-09T07:00:00+08:00', False, '*/15 0-15 * * *', False),
+    ('2026-12-09T07:59:59+08:00', False, '*/15 0-15 * * *', False),
+    ('2026-12-09T08:00:00+08:00', False, '*/15 0-15 * * *', True),
+    ('2026-12-09T08:15:00+08:00', False, '*/15 0-15 * * *', True),
+    ('2026-12-09T23:45:00+08:00', False, '*/15 0-15 * * *', True),
+    ('2026-12-09T23:59:59+08:00', False, '*/15 0-15 * * *', True),
+    ('2026-12-10T00:00:00+08:00', False, '0 16 * * *', True),
+    ('2026-12-10T00:00:59+08:00', False, '0 16 * * *', True),
+    ('2026-12-10T00:07:00+08:00', False, '0 16 * * *', True),
+    ('2027-01-01T00:07:00+08:00', False, '0 16 * * *', True),
+    ('2026-12-10T00:01:00+08:00', False, '*/15 0-15 * * *', False),
+    ('2026-12-10T06:05:00+08:00', False, '*/15 0-15 * * *', False),
+    ('2026-12-10T01:00:00+08:00', True, '', True),
 ])
-def test_schedule_boundaries(timestamp, manual, expected):
+def test_schedule_boundaries(timestamp, manual, scheduled_cron, expected):
     tree = ast.parse(workflow_script('plan'))
     tree.body = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))]
     scope = {}
     exec(compile(tree, str(WORKFLOW), 'exec'), scope)
-    assert scope['should_update'](datetime.fromisoformat(timestamp), manual) is expected
+    assert scope['should_update'](datetime.fromisoformat(timestamp), manual, scheduled_cron) is expected
 
 
 def run_update(monkeypatch, tmp_path, responses):
