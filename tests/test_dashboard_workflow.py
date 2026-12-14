@@ -1,7 +1,5 @@
 """Exercise the actual embedded workflow scripts without calling live services."""
 
-import ast
-from datetime import datetime
 from pathlib import Path
 import subprocess
 import textwrap
@@ -23,27 +21,10 @@ def workflow_script(job):
     return textwrap.dedent('\n'.join(lines))
 
 
-@pytest.mark.parametrize('timestamp,manual,scheduled_cron,expected', [
-    ('2026-12-09T07:00:00+08:00', False, '*/15 0-15 * * *', False),
-    ('2026-12-09T07:59:59+08:00', False, '*/15 0-15 * * *', False),
-    ('2026-12-09T08:00:00+08:00', False, '*/15 0-15 * * *', True),
-    ('2026-12-09T08:15:00+08:00', False, '*/15 0-15 * * *', True),
-    ('2026-12-09T23:45:00+08:00', False, '*/15 0-15 * * *', True),
-    ('2026-12-09T23:59:59+08:00', False, '*/15 0-15 * * *', True),
-    ('2026-12-10T00:00:00+08:00', False, '0 16 * * *', True),
-    ('2026-12-10T00:00:59+08:00', False, '0 16 * * *', True),
-    ('2026-12-10T00:07:00+08:00', False, '0 16 * * *', True),
-    ('2027-01-01T00:07:00+08:00', False, '0 16 * * *', True),
-    ('2026-12-10T00:01:00+08:00', False, '*/15 0-15 * * *', False),
-    ('2026-12-10T06:05:00+08:00', False, '*/15 0-15 * * *', False),
-    ('2026-12-10T01:00:00+08:00', True, '', True),
-])
-def test_schedule_boundaries(timestamp, manual, scheduled_cron, expected):
-    tree = ast.parse(workflow_script('plan'))
-    tree.body = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))]
-    scope = {}
-    exec(compile(tree, str(WORKFLOW), 'exec'), scope)
-    assert scope['should_update'](datetime.fromisoformat(timestamp), manual, scheduled_cron) is expected
+def test_updates_are_manual_only():
+    workflow = WORKFLOW.read_text(encoding='utf-8')
+    triggers = workflow.split('\non:\n', 1)[1].split('\n\n', 1)[0]
+    assert triggers.strip() == 'workflow_dispatch:'
 
 
 def run_update(monkeypatch, tmp_path, responses):
@@ -91,6 +72,11 @@ def test_success_reports_degraded_sources_and_cooldown(monkeypatch, tmp_path, ca
         subprocess.CompletedProcess([], 0, '{"ok":true}\n200', ''),
     ]
     calls, summary, error = run_update(monkeypatch, tmp_path, responses)
-    assert len(calls) == 3 and error is None
+    assert error is None
+    assert [call[call.index('POST') + 1] for call in calls] == [
+        'https://dashboard.example.test/api/admin/update',
+        'https://dashboard.example.test/api/admin/update-monthly-revenue',
+        'https://dashboard.example.test/api/admin/update-financial-report',
+    ]
     assert 'cooldown' in summary and 'degraded source data' in summary
     assert '::warning::' in capsys.readouterr().out

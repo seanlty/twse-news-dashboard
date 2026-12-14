@@ -102,7 +102,11 @@ python src/main.py enrich-cache data/raw/material_info_2026-06-01_2026-06-27.jso
 
 Deployment reminder: see `docs/deployment.md` before production setup.
 
-專案內已提供 GitHub Actions workflow：`.github/workflows/dashboard-update.yml`。排程以 UTC 表示，對應台灣時間每天 `08:00-24:00 Asia/Taipei`，每 15 分鐘依序呼叫三個更新節點。`*/15 0-15 * * *` 對應 `08:00-23:45`，`0 16 * * *` 對應隔日 `00:00` 的最後一輪，共 65 個排程時間點。GitHub 排程可能延遲；零點最後一輪依觸發事件辨識，即使延遲至零點後仍會執行：
+Railway 現有的 `serve` 程序會在背景自動更新。每天台灣時間 08:00 起，每 15 分鐘依序更新自結、月營收、財報，最後兩輪為 23:45 和隔日 00:00，每天共 65 個排程時間點。任何一頁失敗仍會繼續處理下一頁。請在 Railway 服務日誌搜尋 `dashboard_scheduler` 查看每輪結果。
+
+服務偵測到 `RAILWAY_SERVICE_ID` 時預設啟用排程，其他環境預設停用。可用 `TWSE_DASHBOARD_SCHEDULER_ENABLED=0` 或 `1` 覆寫，離線模式一律停用。排程需保持單一常駐實例並掛載 `/data`。重啟後只補當前時段尚未完成的一輪，不重跑整段歷史。
+
+GitHub Actions 的 **Dashboard manual update** 只保留手動執行，可在任何時間呼叫三個受保護的 API。本機也可逐一測試。
 
 ```powershell
 $env:TWSE_DASHBOARD_UPDATE_TOKEN="dev-token"

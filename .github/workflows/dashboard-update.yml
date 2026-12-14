@@ -1,11 +1,6 @@
-name: Dashboard scheduled updates
+name: Dashboard manual update
 
 on:
-  schedule:
-    # UTC: every 15 minutes from 08:00 to 23:45 Asia/Taipei (UTC+8).
-    - cron: "*/15 0-15 * * *"
-    # Final round at 24:00 Asia/Taipei (00:00 the following day).
-    - cron: "0 16 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -15,47 +10,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  plan:
-    name: Check update window
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      should_run: ${{ steps.targets.outputs.should_run }}
-    steps:
-      - name: Check Taipei monitoring window
-        id: targets
-        env:
-          SCHEDULE_CRON: ${{ github.event.schedule }}
-        shell: python
-        run: |
-          import os
-          from datetime import datetime, time
-          from zoneinfo import ZoneInfo
-
-          def should_update(now, manual, scheduled_cron=""):
-              local_minute = now.time().replace(second=0, microsecond=0, tzinfo=None)
-              in_window = local_minute >= time(8, 0) or local_minute == time(0, 0)
-              # Let the final midnight round run even if GitHub starts it late.
-              midnight_round = scheduled_cron == "0 16 * * *"
-              return manual or in_window or midnight_round
-
-          now = datetime.now(ZoneInfo("Asia/Taipei"))
-          scheduled_cron = os.environ.get("SCHEDULE_CRON", "")
-          should_run = should_update(
-              now,
-              os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
-              scheduled_cron,
-          )
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"should_run={str(should_run).lower()}\n")
-          print(f"taipei_now={now.isoformat(timespec='seconds')}")
-          print(f"scheduled_cron={scheduled_cron}")
-          print(f"should_run={should_run}; target=railway")
-
   update:
     name: Update railway
-    needs: plan
-    if: needs.plan.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:

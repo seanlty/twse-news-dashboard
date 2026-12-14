@@ -1,8 +1,9 @@
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from urllib.request import urlopen
 
 import pytest
@@ -1509,6 +1510,37 @@ def test_update_financial_report_cache_records_failure_in_meta(tmp_path: Path) -
     assert meta["fetch_error_count"] == 1
     assert meta["last_error"].startswith("RuntimeError:")
     assert main_module.json.loads(financial_cache.read_text(encoding="utf-8"))[0]["company_id"] == "4739"
+
+
+def test_concurrent_manual_and_scheduled_updates_share_cooldown(tmp_path: Path) -> None:
+    started = Event()
+    release = Event()
+    second_started = Event()
+
+    class BlockingCrawler(FakeCrawler):
+        def fetch_latest_incremental(self, existing_records, *, max_items=0, market):
+            started.set()
+            assert release.wait(timeout=5)
+            return super().fetch_latest_incremental(existing_records, max_items=max_items, market=market)
+
+    crawler = BlockingCrawler()
+    dashboard = make_dashboard(range_cache_file=tmp_path / "range.json", crawler=crawler)
+
+    def manual_update():
+        second_started.set()
+        return dashboard.update_latest_cache()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scheduled = pool.submit(dashboard.update_latest_cache)
+        try:
+            assert started.wait(timeout=5)
+            manual = pool.submit(manual_update)
+            assert second_started.wait(timeout=5)
+        finally:
+            release.set()
+        assert scheduled.result(timeout=5)["skipped"] is False
+        assert manual.result(timeout=5)["reason"] == "cooldown"
+    assert len(crawler.calls) == 2  # one fetch per market, not two competing writes
 
 
 def test_update_latest_cache_merges_and_persists_eps_metrics(tmp_path: Path) -> None:

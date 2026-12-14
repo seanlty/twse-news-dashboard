@@ -1,18 +1,18 @@
 # Initial Launch Tracker
 
-This tracker records what is still needed before the first Zeabur deployment can run with automatic updates.
+This tracker covers deployment of the Railway dashboard and its built-in scheduler.
 
 ## Current Target
 
-- Platform: Zeabur
+- Platform: Railway
 - Docker entrypoint: `python /app/src/main.py serve`
-- Persistent cache mount: Zeabur Volume mounted at `/data`
+- Persistent cache mount: Railway Volume mounted at `/data`
 - Runtime cache folder: `/data/raw`
-- Scheduler: GitHub Actions calling protected update endpoints
+- Scheduler: one worker inside the running Railway dashboard service
 
 ## Required Production Environment
 
-Set these on Zeabur:
+Set these on Railway:
 
 ```text
 HOST=0.0.0.0
@@ -30,41 +30,34 @@ TWSE_DASHBOARD_RECENT_DAYS=7
 FINMIND_TOKEN=<secret-token>
 ```
 
-Set these on GitHub Actions secrets:
+Set these GitHub Actions secrets for manual updates only.
 
 ```text
-TWSE_DASHBOARD_BASE_URL=https://<zeabur-domain>
-TWSE_DASHBOARD_UPDATE_TOKEN=<same-secret-token-as-zeabur>
+TWSE_RAILWAY_BASE_URL=https://<railway-domain>
+TWSE_RAILWAY_UPDATE_TOKEN=<same-secret-token-as-railway>
 ```
 
 ## Progress Checklist
 
 | Item | Status | Implementation |
 | --- | --- | --- |
-| Zeabur Dockerfile | Done | `Dockerfile` uses `WORKDIR /app` and explicitly starts `/app/src/main.py`, avoiding Zeabur's default `/app/main.py` lookup. |
-| GitHub Actions workflow | Done | `.github/workflows/dashboard-update.yml` calls `/api/admin/update`, `/api/admin/update-monthly-revenue`, and `/api/admin/update-financial-report`. |
-| Zeabur persistent cache path | Done | Production defaults now write to `/data/raw/...`; `TWSE_DASHBOARD_DATA_ROOT` can override the root. |
-| Zeabur Volume mount | Manual | Mount a Zeabur Volume at `/data` before enabling the scheduler. |
+| Railway Dockerfile | Done | `Dockerfile` uses `WORKDIR /app` and starts `/app/src/main.py serve`. |
+| Manual GitHub Actions workflow | Done | `.github/workflows/dashboard-update.yml` calls `/api/admin/update`, `/api/admin/update-monthly-revenue`, and `/api/admin/update-financial-report`. |
+| Railway persistent cache path | Done | Production defaults now write to `/data/raw/...`; `TWSE_DASHBOARD_DATA_ROOT` can override the root. |
+| Railway Volume mount | Manual | Mount a Railway Volume at `/data` before enabling the scheduler. |
 | Initial cache seed | Done | Startup seed copies missing bundled `data/raw/material_info_*.json`, `data/raw/monthly_revenue_latest.json`, and optional `data/raw/financial_report_latest.json` into `/data/raw`. |
 | Seed cache tracked by Git | Done | `.gitignore` allows the self-report seed JSON, monthly revenue seed JSON, and optional financial report seed JSON into Git/Docker image. |
 | Seed overwrite protection | Done | Startup seed does not overwrite existing `/data/raw` cache files. |
-| GitHub secrets | Manual | Add `TWSE_DASHBOARD_BASE_URL` and `TWSE_DASHBOARD_UPDATE_TOKEN`. |
+| GitHub secrets | Manual | Add `TWSE_RAILWAY_BASE_URL` and `TWSE_RAILWAY_UPDATE_TOKEN` for manual updates. |
 | First live update verification | Todo | Manually run the workflow and confirm all three update endpoints return `ok: true` or cooldown `skipped: true`. |
 | Health check | Todo | Confirm `GET /health` returns `ok` on the deployed domain. |
 | Data check | Todo | Confirm `/api/news?tab=monthly-revenue` and `/api/news?tab=material-info` return records after deploy. |
 
-## GitHub Actions Behavior
+## Automatic and manual updates
 
-The workflow uses UTC cron expressions for the intended monitoring window of `08:00-24:00 Asia/Taipei`, every 15 minutes, including the following day's `00:00` final round.
+The single Railway server runs all three updates every 15 minutes from 08:00 through 23:45 Taipei time and once at the following midnight. Check the 65 daily slots in Railway logs using `dashboard_scheduler`. See [deployment notes](deployment.md#railway-scheduler) for restart and override behavior.
 
-Current schedule:
-
-- `*/15 0-15 * * *`: `08:00-23:45 Asia/Taipei`, every 15 minutes
-- `0 16 * * *`: `24:00 Asia/Taipei` (the following day's `00:00`)
-
-There are 65 scheduled rounds per monitoring day. The job also checks `Asia/Taipei` local time inside the workflow as a safety gate. It proceeds during `08:00-24:00 Asia/Taipei`, for the final midnight cron event even if delayed, or when manually triggered with `workflow_dispatch`.
-
-Endpoints called:
+GitHub Actions runs **Dashboard manual update** only on manual dispatch. It uses these protected endpoints.
 
 ```text
 POST /api/admin/update
@@ -72,7 +65,7 @@ POST /api/admin/update-monthly-revenue
 POST /api/admin/update-financial-report
 ```
 
-Both use:
+All three manual calls use the same bearer token.
 
 ```text
 Authorization: Bearer <TWSE_DASHBOARD_UPDATE_TOKEN>
@@ -108,9 +101,9 @@ TWSE_DASHBOARD_SEED_CACHE_ON_START=0
 ## Remaining Before First Public Use
 
 1. Commit and push the Dockerfile, workflow, and cache-path changes to the default branch.
-2. Configure Zeabur env vars and mount the `/data` Volume.
+2. Configure Railway env vars and mount the `/data` Volume.
 3. Configure GitHub Actions secrets.
-4. Deploy Zeabur and confirm `/health`.
+4. Deploy Railway and confirm `/health`.
 5. Run `dashboard-update.yml` manually once.
 6. Check `/api/news?tab=material-info`, `/api/news?tab=monthly-revenue`, and `/api/news?tab=financial-report`.
-7. Let the scheduled workflow run at least once inside `08:00-24:00 Asia/Taipei` and inspect logs.
+7. Confirm a Railway scheduler round and all three page results in the deployment logs.

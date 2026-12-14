@@ -123,6 +123,8 @@ FinLab line-item input cache:
 
 ## Environment Variables
 
+- `TWSE_DASHBOARD_SCHEDULER_ENABLED` controls the built-in server scheduler. It defaults on for Railway and off locally. Offline mode disables it.
+
 - `TWSE_DASHBOARD_UPDATE_TOKEN`: required for update endpoints in production.
 - `TWSE_DASHBOARD_DATA_ROOT`: persistent cache root. Default is `/data`.
 - `TWSE_DASHBOARD_RANGE_CACHE_FILE`: active self-reported/attention financial range cache path.
@@ -151,5 +153,5 @@ FinLab line-item input cache:
 | Zeabur persistent cache defaults | Done | Production defaults write cache files under `/data/raw`. |
 | Initial launch cache seed | Done | Startup seed copies missing bundled range/monthly caches into `/data/raw`. |
 | Financial report dedicated update/cache | Done | Uses `/data/raw/financial_report_latest.json` plus `/data/raw/financial_report_latest_meta.json`. |
-| Deployment scheduler workflow | Done | `.github/workflows/dashboard-update.yml` calls all three update endpoints. |
-| Production scheduler activation | Todo | Add GitHub secrets and confirm workflow runs on the default branch. |
+| Railway scheduler | Done | The server updates all three caches every 15 minutes from 08:00 through midnight in Taipei. Check the service logs for `dashboard_scheduler`. |
+| Manual GitHub updates | Done | `.github/workflows/dashboard-update.yml` calls all three protected endpoints on manual dispatch only. |

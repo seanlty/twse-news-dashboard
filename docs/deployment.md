@@ -50,16 +50,16 @@ The `serve` command reads these environment variables as defaults:
 python src/main.py serve
 ```
 
-## Zeabur Docker entrypoint
+## Railway Docker entrypoint
 
-The repository includes a `Dockerfile` for Zeabur deployment. It sets:
+The repository includes a `Dockerfile` for Railway deployment. It sets:
 
 ```text
 WORKDIR /app
 CMD ["python", "/app/src/main.py", "serve"]
 ```
 
-This is intentional: Zeabur often assumes an app entry under `/app`, but this repo's server entrypoint is `src/main.py`, not `/app/main.py`.
+Keep the HTTP service running continuously with one replica and Serverless sleeping disabled.
 
 ## Production deployment TODO
 
@@ -69,15 +69,15 @@ The current stable production direction is:
 2. Ship or mount that cache file with the production instance.
 3. Set `TWSE_DASHBOARD_RANGE_CACHE_FILE` to that cache path.
 4. Start the server with `python src/main.py serve`.
-5. Configure a scheduler to call `/api/admin/update`, `/api/admin/update-monthly-revenue`, and `/api/admin/update-financial-report` for incremental updates.
+5. Confirm the built-in scheduler starts in the Railway deployment logs. Do not configure another cron trigger.
 6. Keep `TWSE_DASHBOARD_UPDATE_TOKEN` set and call the update endpoint with `Authorization: Bearer <token>`.
-7. Verify the deployed page has data before enabling the scheduler.
+7. Verify all three deployed tabs have data and check the next scheduled round in the service logs.
 
 This avoids an empty first page while the app is waiting for the first live crawl.
 
-## Zeabur persistent cache
+## Railway persistent cache
 
-For Zeabur, mount a Volume at:
+For Railway, mount a Volume at:
 
 ```text
 /data
@@ -85,7 +85,7 @@ For Zeabur, mount a Volume at:
 
 The app defaults to `/data/raw/...` for production cache files. Keep update endpoints writing to this mounted path instead of repo-relative `./data` or `./cache` paths, because the default service filesystem is stateless and can reset on restart or redeploy.
 
-For material-info/self-report data, the active cache is `/data/raw/material_info_range.json` and the lifecycle metadata file is `/data/raw/material_info_range_meta.json`. On first boot, `python src/main.py serve` promotes an existing legacy `/data/raw/material_info_*.json` file into the active cache when present; otherwise it seeds the active cache from the bundled repo `data/raw` folder. This preserves already-updated Zeabur volume data while moving the page away from date-stamped seed filenames.
+For material-info/self-report data, the active cache is `/data/raw/material_info_range.json` and the lifecycle metadata file is `/data/raw/material_info_range_meta.json`. On first boot, `python src/main.py serve` promotes an existing legacy `/data/raw/material_info_*.json` file into the active cache when present; otherwise it seeds the active cache from the bundled repo `data/raw` folder. This preserves already-updated volume data while moving the page away from date-stamped seed filenames.
 
 The metadata file records seed/update lifecycle fields such as `seeded_at`, `last_success_at`, `last_error`, `record_count`, and `newest_spoke_at`. The page header should describe source/update state from metadata, not infer freshness from the cache filename.
 
@@ -99,25 +99,23 @@ Seed behavior can be disabled with:
 TWSE_DASHBOARD_SEED_CACHE_ON_START=0
 ```
 
-## Scheduler reminder
+## Railway scheduler
 
-When moving to production, run all update endpoints every 15 minutes during the active monitoring window:
+The existing `serve` process starts one background worker when Railway supplies `RAILWAY_SERVICE_ID`. Local servers default to manual updates. Set `TWSE_DASHBOARD_SCHEDULER_ENABLED=0` to disable scheduling or `1` to enable it explicitly. Offline mode always disables scheduling. Keep a single always-on replica with the persistent volume mounted at `/data`.
 
-```text
-08:00-24:00 Asia/Taipei (including the following day's 00:00 final round)
-```
+The worker runs on Taipei quarter hours from 08:00 through 23:45, plus the following midnight (65 rounds daily, weekends included). It calls the material information, monthly revenue summary and financial report update methods directly, in order. Each update takes the same process lock as its HTTP counterpart. Ordinary reads remain available. A failed page does not block the following pages, and the existing material cooldown still applies.
 
-The repo includes `.github/workflows/dashboard-update.yml` for GitHub Actions. The UTC schedules are `*/15 0-15 * * *` (08:00-23:45 Taipei) and `0 16 * * *` (the following day's 00:00), giving 65 scheduled rounds per monitoring day. The in-job `Asia/Taipei` safety gate also recognizes the final midnight cron event, so that round is allowed even if GitHub starts it after midnight. The scheduler calls:
+Each attempted round records its slot, finish time and page results in `/data/raw/dashboard_scheduler.json` after all three calls. On restart or an overrun the worker considers only the current quarter hour, without replaying older slots. The last round can start during the 00:00 minute. From 00:01 until 08:00 the worker waits. The next scheduled time stays aligned to the clock even when a crawl takes several minutes.
+
+Filter Railway deployment logs for `dashboard_scheduler` to see startup, slot, per-page outcome and completion. Outcomes include `success`, `partial`, `cooldown` and `failed`. An interrupted round may be retried on restart during the same slot. The state file is separate from the three cache metadata files.
+
+## Manual updates on GitHub Actions
+
+Run **Dashboard manual update** at any time using `workflow_dispatch`. The workflow has no schedule. It calls the following protected Railway endpoints in order.
 
 - `POST /api/admin/update`
 - `POST /api/admin/update-monthly-revenue`
 - `POST /api/admin/update-financial-report`
-
-A host cron or external cron service can still be used as a backup. The dashboard server already has a 300 second cooldown on `/api/admin/update`, so accidental repeated calls should not immediately hammer MOPS.
-
-### Railway-only schedule (updated 2026-12-09)
-
-The Zeabur project has been deleted. Scheduled and manual runs now update **Railway only**, every 15 minutes on the 08:00–24:00 Asia/Taipei schedule. This supersedes the earlier plan to update both platforms through November 30.
 
 Repository Actions secrets:
 
@@ -128,8 +126,6 @@ Repository Actions secrets:
 The GitHub secret `TWSE_RAILWAY_UPDATE_TOKEN` must match the Railway environment variable `TWSE_DASHBOARD_UPDATE_TOKEN`. Legacy Zeabur secrets are no longer referenced by this workflow. Keep credentials out of this repository and workflow logs.
 
 All three Railway update endpoints are attempted even if one fails. The job summary shows each HTTP status and outcome; raw API response bodies are not printed. A 200 response must also contain `ok: true` to count as successful. Degraded source results are reported as warnings.
-
-For a manual check, run **Dashboard scheduled updates** without additional inputs. Manual runs bypass the time-of-day gate. GitHub scheduled execution is best-effort and can be delayed or skipped, especially under load; the fifteen-minute cron is not a guaranteed fifteen-minute refresh interval.
 
 ### Material-information resilience and diagnostics
 
@@ -151,7 +147,7 @@ The monthly revenue cache update endpoint is `POST /api/admin/update-monthly-rev
 
 Monthly revenue scheduler direction:
 
-1. Run a cron, GitHub Actions schedule, or external cron service every 15 minutes during `08:00-24:00 Asia/Taipei`, including the following day's `00:00` final round.
+1. The Railway worker runs this update every 15 minutes during `08:00-24:00 Asia/Taipei`, including the following day's `00:00` final round.
 2. Each scheduled call dynamically targets the previous calendar month as the revenue month. For example, calls during July 2026 target `2026/06` monthly revenue.
 3. First fetch MOPS `t21sc04_ifrs` monthly revenue summary for both `sii` and `otc`.
 4. If `sii` fails, use TWSE OpenAPI `https://openapi.twse.com.tw/v1/opendata/t187ap05_L` as the listed-company fallback.
@@ -178,7 +174,7 @@ The financial report cache update endpoint is `POST /api/admin/update-financial-
 
 Financial report scheduler direction:
 
-1. Run the endpoint every 15 minutes in the same `08:00-24:00 Asia/Taipei` monitoring window as the other update endpoints, including the following day's `00:00` final round.
+1. The Railway worker runs this update every 15 minutes in the same `08:00-24:00 Asia/Taipei` monitoring window as the other update endpoints, including the following day's `00:00` final round.
 2. By default the target quarter is the previous completed calendar quarter. For example, calls during June 2026 target `2026Q1`; calls during July 2026 target `2026Q2`.
 3. The endpoint scans recent MOPS material-information query dates. Default lookback is `3` days and can be changed with `TWSE_DASHBOARD_FINANCIAL_REPORT_LOOKBACK_DAYS` or `?lookback_days=7`.
 4. MOPS query dates can include rows from adjacent announcement dates, so the updater filters by actual `spoke_date_roc` and de-duplicates by company/date/time/quarter/subject.

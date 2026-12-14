@@ -12,8 +12,10 @@ import shutil
 import time
 from collections import Counter
 from datetime import date, datetime, time as datetime_time, timedelta
+from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, RLock, Thread
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlencode, urlparse
 from zoneinfo import ZoneInfo
@@ -21,6 +23,7 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
+from dashboard_scheduler import run_scheduler
 from financial_report_crawler import (
     build_financial_report_record,
     dedupe_financial_report_records,
@@ -74,6 +77,7 @@ from monthly_revenue_eps import (
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT_ENV = "TWSE_DASHBOARD_DATA_ROOT"
 SEED_CACHE_ON_START_ENV = "TWSE_DASHBOARD_SEED_CACHE_ON_START"
+SCHEDULER_ENABLED_ENV = "TWSE_DASHBOARD_SCHEDULER_ENABLED"
 DEFAULT_DATA_ROOT = Path("/data")
 BUNDLED_RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
 DEFAULT_RAW_DATA_DIR = DEFAULT_DATA_ROOT / "raw"
@@ -3978,6 +3982,16 @@ def render_dashboard(
 </html>"""
 
 
+def serialized_update(method):
+    """Keep scheduled and HTTP writers out of each other's crawlers and cache files."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self.update_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 class DashboardServer:
     """Tiny HTTP server with either live crawling or an offline JSON file."""
 
@@ -4012,6 +4026,8 @@ class DashboardServer:
         financial_report_finlab_cache_file: Path = DEFAULT_FINLAB_FINANCIAL_REPORT_CACHE_PATH,
         financial_report_finlab_cache_ttl_seconds: int = DEFAULT_FINANCIAL_REPORT_FINLAB_CACHE_TTL_SECONDS,
     ) -> None:
+        # A material update can also invoke the company-specific monthly updater.
+        self.update_lock = RLock()
         self.crawler = crawler
         self.monthly_revenue_crawler = monthly_revenue_crawler or MonthlyRevenueCrawler(
             request_interval_seconds=getattr(crawler, "request_interval_seconds", DEFAULT_REQUEST_INTERVAL_SECONDS)
@@ -4291,6 +4307,7 @@ class DashboardServer:
         start_date = end_date - timedelta(days=days - 1)
         return [start_date + timedelta(days=offset) for offset in range(days)]
 
+    @serialized_update
     def update_financial_report_cache(
         self,
         target_quarter: str | None = None,
@@ -4429,6 +4446,7 @@ class DashboardServer:
             )
             raise
 
+    @serialized_update
     def update_monthly_revenue_summary_cache(self) -> dict[str, Any]:
         cache_file = self.monthly_revenue_output_path
         revenue_roc_year, revenue_month = self._current_monthly_revenue_target()
@@ -4474,6 +4492,7 @@ class DashboardServer:
             self.cache_records[MONTHLY_REVENUE_SUMMARY_CACHE_KEY] = merged_records
             self.cache_at[MONTHLY_REVENUE_SUMMARY_CACHE_KEY] = time.monotonic()
             source = format_monthly_revenue_cache_source(cache_file, merged_records)
+            self.cache_records[f"{MONTHLY_REVENUE_SUMMARY_CACHE_KEY}:source"] = [{"source": source}]
             return {
                 "ok": market_failure_count == 0,
                 "degraded": market_failure_count > 0,
@@ -4508,6 +4527,7 @@ class DashboardServer:
             )
             raise
 
+    @serialized_update
     def update_monthly_revenue_cache(self) -> dict[str, Any]:
         cache_file = self.monthly_revenue_output_path
         existing_records = self._load_offline_records(cache_file) if cache_file.exists() else []
@@ -4559,6 +4579,7 @@ class DashboardServer:
             market_results.append({key: value for key, value in result.items() if key != "records"})
         return sort_records_by_spoke_time(dedupe_records(records)), market_results
 
+    @serialized_update
     def update_latest_cache(self) -> dict[str, Any]:
         """Fetch realtime rows and merge them into the persistent range cache."""
         now = time.monotonic()
@@ -4942,6 +4963,26 @@ def enrich_cache_command(args: argparse.Namespace) -> None:
     )
 
 
+def start_dashboard_scheduler(dashboard: DashboardServer, stop: Event) -> Thread | None:
+    enabled = env_bool(SCHEDULER_ENABLED_ENV, bool(os.environ.get("RAILWAY_SERVICE_ID")))
+    if not enabled or dashboard.offline_file is not None:
+        return None
+
+    updates = {
+        TAB_MATERIAL_INFO: dashboard.update_latest_cache,
+        TAB_MONTHLY_REVENUE: dashboard.update_monthly_revenue_summary_cache,
+        TAB_FINANCIAL_REPORT: dashboard.update_financial_report_cache,
+    }
+    worker = Thread(
+        name="dashboard-scheduler",
+        target=run_scheduler,
+        args=(updates, dashboard_cache_path("dashboard_scheduler.json"), stop, taiwan_now),
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
 def serve_command(args: argparse.Namespace) -> None:
     if env_bool(SEED_CACHE_ON_START_ENV, True):
         seeded_paths = seed_persistent_cache_files(dashboard_raw_data_dir())
@@ -4983,9 +5024,16 @@ def serve_command(args: argparse.Namespace) -> None:
         financial_report_finlab_cache_file=args.financial_report_finlab_cache_file,
         financial_report_finlab_cache_ttl_seconds=args.financial_report_finlab_cache_ttl_seconds,
     )
-    server = ThreadingHTTPServer((args.host, args.port), build_handler(dashboard))
-    print(f"Serving dashboard at http://{args.host}:{args.port}")
-    server.serve_forever()
+    with ThreadingHTTPServer((args.host, args.port), build_handler(dashboard)) as server:
+        stop = Event()
+        worker = start_dashboard_scheduler(dashboard, stop)
+        try:
+            print(f"Serving dashboard at http://{args.host}:{args.port}")
+            server.serve_forever()
+        finally:
+            stop.set()
+            if worker is not None:
+                worker.join(timeout=5)
 
 
 def build_parser() -> argparse.ArgumentParser:
