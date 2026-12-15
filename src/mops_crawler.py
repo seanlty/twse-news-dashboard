@@ -635,12 +635,30 @@ def parse_detail_assignments(onclick: str) -> dict[str, str]:
     return {name: value for name, _, value in FORM_ASSIGNMENT_PATTERN.findall(onclick)}
 
 
-def parse_latest_list(html: str) -> list[dict[str, Any]]:
-    """Parse realtime material-information rows from the MOPS list HTML."""
+def _is_empty_market_page(soup: BeautifulSoup, market: str) -> bool:
+    """MOPS omits the results form when a market has no announcements yet."""
+    label = {"sii": "市場別：上市公司", "otc": "市場別：上櫃公司"}.get(market)
+    picker = soup.find("form", attrs={"name": "fm_t05sr01_1_1", "action": AJAX_PATH})
+    if not label or picker is None or clean_text(soup.title) != "公開資訊觀測站":
+        return False
+    message = "資料庫中查無需求資料"
+    # Fail closed if a block/maintenance notice appears alongside the empty message.
+    return (
+        clean_text(picker.select_one("table.noBorder td.compName")) == label
+        and clean_text(picker.select_one("table.noBorder h3")) == message
+        and clean_text(soup.body) == f"{label} {message}"
+    )
+
+
+def parse_latest_list(html: str, *, expected_market: str | None = None) -> list[dict[str, Any]]:
+    """Require a recognized results or empty page for incremental market updates."""
     soup = BeautifulSoup(html, "html.parser")
     form = soup.find("form", attrs={"name": "fm_t05sr01_1"})
-    if not isinstance(form, Tag):
-        return []
+    table = form.find("table", class_="hasBorder") if form else None
+    if not isinstance(table, Tag):
+        if expected_market is None or (form is None and _is_empty_market_page(soup, expected_market)):
+            return []
+        raise ValueError("Unrecognized MOPS list response")
 
     hidden_payload: dict[str, str] = {}
     for hidden in form.find_all("input", attrs={"type": "hidden"}):
@@ -648,14 +666,12 @@ def parse_latest_list(html: str) -> list[dict[str, Any]]:
         if name:
             hidden_payload[name] = hidden.get("value", "")
 
-    table = form.find("table", class_="hasBorder")
-    if not isinstance(table, Tag):
-        return []
-
     rows: list[dict[str, Any]] = []
     for tr in table.find_all("tr"):
         cells = tr.find_all("td", recursive=False)
         if len(cells) < 6:
+            if expected_market is not None and cells:
+                raise ValueError("Incomplete MOPS list row")
             continue
 
         button = cells[-1].find("input", attrs={"value": "詳細資料"})
@@ -825,6 +841,13 @@ def parse_detail(html: str) -> dict[str, Any]:
     }
 
 
+def _request_error_code(exc: Exception) -> str:
+    """Keep status codes, never upstream messages, URLs or response bodies."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return f"HTTP{exc.response.status_code}"
+    return type(exc).__name__
+
+
 @dataclass
 class MopsCrawler:
     """Small MOPS crawler with request throttling."""
@@ -850,7 +873,7 @@ class MopsCrawler:
 
     def _request(
         self, method: str, path: str, *, retries: int = 0,
-        deadline: float | None = None, **kwargs: Any,
+        deadline: float | None = None, require_200: bool = False, **kwargs: Any,
     ) -> str:
         for attempt in range(retries + 1):
             elapsed = time.monotonic() - self._last_request_at
@@ -871,6 +894,8 @@ class MopsCrawler:
                     method, urljoin(self.base_url, path), timeout=timeout, **kwargs,
                 )
                 response.raise_for_status()
+                if require_200 and response.status_code != 200:
+                    raise requests.HTTPError("Unexpected MOPS response status", response=response)
                 response.encoding = "utf-8"
                 return response.text
             except (requests.ConnectionError, requests.Timeout):
@@ -897,25 +922,23 @@ class MopsCrawler:
         """
         result: dict[str, Any] = {
             "market": market, "summary_ok": False, "records": [], "errors": [],
+            "announcement_count": None,
             "reused_details": 0, "fetched_details": 0, "pending_details": 0,
         }
         deadline = time.monotonic() + budget_seconds
         try:
             html = self._request(
                 "POST", AJAX_PATH, data={"TYPEK": market, "step": "0"},
-                retries=1, deadline=deadline,
+                retries=1, deadline=deadline, require_200=True,
             )
-            soup = BeautifulSoup(html, "html.parser")
-            form = soup.find("form", attrs={"name": "fm_t05sr01_1"})
-            if form is None or form.find("table", class_="hasBorder") is None:
-                raise ValueError("Unrecognized MOPS list response")
-            summaries = sort_records_by_spoke_time(dedupe_records(parse_latest_list(html)))
+            rows = parse_latest_list(html, expected_market=market)
+            summaries = sort_records_by_spoke_time(dedupe_records(rows))
+            result["announcement_count"] = len(rows)
             if max_items > 0:
                 summaries = summaries[:max_items]
             result["summary_ok"] = True
         except (requests.RequestException, ValueError) as exc:
-            # Do not persist upstream URLs, headers, or response bodies in errors.
-            result["errors"].append(f"{market}: list {type(exc).__name__}")
+            result["errors"].append(f"{market}: list {_request_error_code(exc)}")
             return result
 
         cached_by_id = {record_identity(row): row for row in existing_records}
@@ -968,7 +991,7 @@ class MopsCrawler:
                 result["fetched_details"] += 1
                 consecutive_failures = 0
             except (requests.RequestException, ValueError) as exc:
-                result["errors"].append(f"{market}: detail {type(exc).__name__}")
+                result["errors"].append(f"{market}: detail {_request_error_code(exc)}")
                 result["pending_details"] += 1
                 consecutive_failures += 1
                 if cached:

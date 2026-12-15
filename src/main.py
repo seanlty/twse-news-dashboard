@@ -3992,6 +3992,14 @@ def serialized_update(method):
     return wrapped
 
 
+class MaterialListsUnavailable(RuntimeError):
+    """Keep both markets' diagnostics available to the scheduled caller on failure."""
+
+    def __init__(self, market_results: list[dict[str, Any]]) -> None:
+        super().__init__("MOPS listed and OTC lists unavailable; previous cache retained")
+        self.market_results = market_results
+
+
 class DashboardServer:
     """Tiny HTTP server with either live crawling or an offline JSON file."""
 
@@ -4605,7 +4613,7 @@ class DashboardServer:
 
             latest_records, market_results = self._fetch_latest_listed_otc_records(existing_records)
             if not any(result["summary_ok"] for result in market_results):
-                raise RuntimeError("MOPS listed and OTC lists unavailable; previous cache retained")
+                raise MaterialListsUnavailable(market_results)
             latest_records = enrich_records_for_cache(latest_records)
             merged_records = sort_records_by_spoke_time(
                 dedupe_records([*latest_records, *existing_records])

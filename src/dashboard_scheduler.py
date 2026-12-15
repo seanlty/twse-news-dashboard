@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -28,11 +29,65 @@ def schedule_times(now: datetime) -> tuple[datetime | None, datetime]:
     return slot, slot + timedelta(minutes=INTERVAL_MINUTES)
 
 
+def _market_error_code(error: str) -> str:
+    """Only log recognized diagnostics, never raw crawler or upstream text."""
+    if not isinstance(error, str):
+        return "unknown"
+    match = re.fullmatch(
+        r"(?:sii|otc): (list|detail) (HTTP[0-9]{3}|HTTPError|ValueError|ConnectionError|"
+        r"Timeout|ConnectTimeout|ReadTimeout|SSLError|ProxyError|ChunkedEncodingError|RequestException)",
+        error,
+    )
+    if match:
+        return f"{match[1]}.{match[2]}"
+    if error in ("sii: remaining details deferred", "otc: remaining details deferred"):
+        return "detail.deferred"
+    return "unknown"
+
+
+def _log_count(value: Any) -> int | str:
+    return value if type(value) is int and value >= 0 else "unknown"
+
+
+def _log_material_markets(slot: datetime, markets: list[dict[str, Any]]) -> None:
+    # Incomplete diagnostics must not interrupt updates to the other pages.
+    if not isinstance(markets, list):
+        markets = []
+    by_market = {
+        item["market"]: item for item in markets
+        if isinstance(item, dict) and item.get("market") in ("sii", "otc")
+    }
+    for market in ("sii", "otc"):
+        prefix = f"dashboard_scheduler slot={slot.isoformat()} page=material-info market={market}"
+        item = by_market.get(market, {})
+        errors = item.get("errors")
+        if not isinstance(errors, list) or "summary_ok" not in item:
+            print(f"{prefix} status=unknown announcements=unknown", flush=True)
+            continue
+        count = _log_count(item.get("announcement_count"))
+        if not item["summary_ok"]:
+            status = "failed"
+            count = "unknown"
+        elif errors:
+            status = "partial"
+        else:
+            status = "empty" if count == 0 else "success"
+        codes = dict.fromkeys(_market_error_code(error) for error in errors)
+        print(
+            f"{prefix} status={status} announcements={count} "
+            f"fetched={_log_count(item.get('fetched_details'))} "
+            f"reused={_log_count(item.get('reused_details'))} "
+            f"pending={_log_count(item.get('pending_details'))} error={','.join(codes) or 'none'}",
+            flush=True,
+        )
+
+
 def run_round(updates: Updates, slot: datetime) -> dict[str, str]:
     results = {}
     for page, update in updates.items():
         try:
             payload = update()
+            markets = payload.get("market_results", [])
             if payload.get("ok") is not True:
                 outcome = "failed"
             elif payload.get("skipped"):
@@ -44,6 +99,10 @@ def run_round(updates: Updates, slot: datetime) -> dict[str, str]:
         except Exception as exc:
             # Upstream exception text and response bodies can contain credentials.
             outcome = f"failed:{type(exc).__name__}"
+            markets = getattr(exc, "market_results", [])
+        # A cooldown response carries the previous round's counters.
+        if page == "material-info" and outcome != "cooldown":
+            _log_material_markets(slot, markets)
         results[page] = outcome
         print(f"dashboard_scheduler slot={slot.isoformat()} page={page} result={outcome}", flush=True)
     return results

@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import main as app  # noqa: E402
-from dashboard_scheduler import TAIPEI, run_scheduler, schedule_times  # noqa: E402
+from dashboard_scheduler import TAIPEI, run_round, run_scheduler, schedule_times  # noqa: E402
 
 
 def test_daily_grid_from_utc_includes_midnight_and_resumes_at_eight():
@@ -124,6 +124,51 @@ def test_railway_worker_runs_all_pages_and_records_failures_without_secrets(
 
     run_scheduler({"test": resumed_update}, path, stop, lambda: now)
     assert starts == [datetime(2026, 12, 14, 9, 45, tzinfo=TAIPEI)]
+
+
+def test_material_market_logs_distinguish_empty_success_partial_and_cooldown(capsys):
+    slot = datetime(2026, 12, 15, 8, 15, tzinfo=TAIPEI)
+    empty = dict(market="sii", summary_ok=True, announcement_count=0, errors=[],
+                 fetched_details=0, reused_details=0, pending_details=0)
+    otc = dict(empty, market="otc", announcement_count=4, fetched_details=1, reused_details=3)
+    payload = {"ok": True, "market_results": [empty, otc]}
+    updates = {"material-info": lambda: payload, "monthly-revenue": lambda: payload}
+    run_round(updates, slot)
+    logs = capsys.readouterr().out
+    assert logs.count("market=") == 2
+    assert "slot=2026-12-15T08:15:00+08:00 page=material-info market=sii status=empty announcements=0" in logs
+    assert "market=otc status=success announcements=4 fetched=1 reused=3 pending=0" in logs
+
+    otc.update(errors=["otc: detail Timeout", "private-token"], pending_details=1, reused_details=2)
+    payload["degraded"] = True
+    run_round(updates, slot)
+    logs = capsys.readouterr().out
+    assert "market=otc status=partial announcements=4 fetched=1 reused=2 pending=1" in logs
+    assert "Timeout" in logs and "private-token" not in logs
+    assert "page=material-info result=partial" in logs
+
+    payload["skipped"] = True
+    run_round(updates, slot)
+    logs = capsys.readouterr().out
+    assert "page=material-info result=cooldown" in logs
+    assert "announcements=4" not in logs and "Timeout" not in logs
+
+
+def test_incomplete_market_diagnostics_do_not_stop_other_pages_or_log_raw_values(capsys):
+    slot = datetime(2026, 12, 15, 8, 30, tzinfo=TAIPEI)
+    markets = [
+        {"market": "sii", "summary_ok": True, "announcement_count": "private-token",
+         "errors": [], "fetched_details": "private-token"},
+        {"market": "otc", "summary_ok": False, "errors": ["otc: list HTTP403"]},
+    ]
+    results = run_round({
+        "material-info": lambda: {"ok": True, "degraded": True, "market_results": markets},
+        "financial-report": lambda: {"ok": True},
+    }, slot)
+    assert results == {"material-info": "partial", "financial-report": "success"}
+    logs = capsys.readouterr().out
+    assert "private-token" not in logs
+    assert "market=otc status=failed announcements=unknown" in logs and "list.HTTP403" in logs
 
 
 def test_local_offline_and_disabled_servers_do_not_start_worker(monkeypatch):

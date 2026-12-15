@@ -10,6 +10,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import main as dashboard_module
 import mops_crawler as mops
+from dashboard_scheduler import run_round
 
 
 def list_html(subjects=("Announcement A", "Announcement B", "Announcement C")):
@@ -20,6 +21,19 @@ def list_html(subjects=("Announcement A", "Announcement B", "Announcement C")):
         <input value="詳細資料" onclick="document.fm.SEQ_NO.value='{index}';document.fm.COMPANY_ID.value='{1000 + index}';">
         </td></tr>""")
     return "<form name='fm_t05sr01_1'><input type='hidden' name='step' value='1'><table class='hasBorder'>" + "".join(rows) + "</table></form>"
+
+
+def no_announcements(market="sii"):
+    # The MOPS response on 2026-12-15 had only the market picker, no results form.
+    label = {"sii": "上市公司", "otc": "上櫃公司"}[market]
+    return f"""<html><head><title>公開資訊觀測站</title></head><body><div id="div01">
+        <form action="/mops/web/ajax_t05sr01_1" method="post" name="fm_t05sr01_1_1">
+        <input name="TYPEK" type="hidden"><input name="step" type="hidden" value="0">
+        <table class="noBorder"><tr><td class="compName">市場別：{label}</td></tr>
+        <tr><td><input type="button" value="全體公司"></td></tr>
+        <tr><td><h3>資料庫中查無需求資料</h3></td></tr></table></form>
+        <form name="fm" action="/mops/web/t05st02"><input type="button" value="前一日資料"></form>
+        </div></body></html>"""
 
 
 DETAIL = "<table class='hasBorder'><tr><th>說明</th><td>Current announcement detail</td></tr></table>"
@@ -108,11 +122,13 @@ def test_transient_connection_failure_retries_once_with_backoff(monkeypatch):
     assert waits == [2]
 
 
-@pytest.mark.parametrize("status,attempts", [(403, 1), (429, 2), (503, 2)])
+@pytest.mark.parametrize("status,attempts", [(206, 1), (403, 1), (429, 2), (503, 2)])
 def test_http_retry_is_limited_to_transient_statuses(status, attempts):
-    client = crawler([response("unavailable", status)] * 2)
+    client = crawler([response(no_announcements(), status)] * 2)
     result = client.fetch_latest_incremental([], market="sii")
     assert result["summary_ok"] is False
+    assert result["announcement_count"] is None
+    assert str(status) in result["errors"][0]
     assert len(client.session.calls) == attempts
 
 
@@ -153,6 +169,40 @@ def test_valid_empty_list_is_success():
     assert result["summary_ok"] is True
     assert result["records"] == []
     assert result["errors"] == []
+
+
+@pytest.mark.parametrize("market", ["sii", "otc"])
+def test_empty_market_picker_is_a_successful_list_without_detail_requests(market):
+    client = crawler([response(no_announcements(market))])
+    result = client.fetch_latest_incremental([], market=market)
+    assert result["summary_ok"] and result["announcement_count"] == 0
+    assert result["records"] == result["errors"] == []
+    assert len(client.session.calls) == 1
+
+
+@pytest.mark.parametrize("html", [
+    "<h3>資料庫中查無需求資料</h3>",
+    no_announcements("otc"),
+    no_announcements().replace("ajax_t05sr01_1", "ajax_other"),
+    no_announcements().replace("資料庫中查無需求資料", "系統維護中"),
+    no_announcements().replace("</body>", "<p>Access denied</p></body>"),
+    no_announcements().replace("</body>", "<form name='fm_t05sr01_1'></form></body>"),
+    list_html(()).replace("</table>", "<tr><td>Service unavailable</td></tr></table>"),
+], ids=["message-only", "wrong-market", "wrong-form", "maintenance", "blocked", "mixed", "broken-row"])
+def test_ambiguous_or_broken_list_cannot_be_a_successful_zero(html):
+    result = crawler([response(html)]).fetch_latest_incremental([], market="sii")
+    assert not result["summary_ok"]
+    assert result["announcement_count"] is None
+    assert result["errors"] == ["sii: list ValueError"]
+
+
+def test_announcement_count_precedes_detail_limit_and_failures():
+    result = crawler([response(list_html()), response("blocked", 403)]).fetch_latest_incremental(
+        [], market="otc", max_items=1,
+    )
+    assert result["announcement_count"] == 3
+    assert result["fetched_details"] == 0 and result["pending_details"] == 1
+    assert "403" in result["errors"][0]
 
 
 def test_two_consecutive_detail_failures_defer_remaining_requests():
@@ -276,3 +326,56 @@ def test_detail_failure_marks_partial_even_when_both_lists_succeed(tmp_path):
     assert result["degraded"] is True
     assert result["pending_details"] == 1
     assert dashboard_module.load_range_cache_meta(cache)["update_status"] == "partial"
+
+
+@pytest.mark.parametrize("empty_markets", [{"sii"}, {"otc"}, {"sii", "otc"}], ids=["sii", "otc", "both"])
+def test_verified_empty_markets_advance_success_and_keep_history(tmp_path, empty_markets):
+    app, cache, _ = server(tmp_path, {})
+    old = json.loads(cache.read_text(encoding="utf-8"))
+    outcomes = []
+    for market in ("sii", "otc"):
+        if market in empty_markets:
+            outcomes.append(response(no_announcements(market)))
+        else:
+            outcomes.extend([response(list_html(("New announcement",))), response(DETAIL)])
+    app.crawler = crawler(outcomes)
+    result = app.update_latest_cache()
+    meta = dashboard_module.load_range_cache_meta(cache)
+    assert result["ok"] and not result["degraded"]
+    assert meta["update_status"] == "complete" and meta["last_error"] is None
+    assert meta["last_success_at"] == result["updated_at"] != "2026-10-29T13:25:40+08:00"
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    assert old[0] in saved
+    assert len(saved) == len(old) + (2 - len(empty_markets))
+    if len(empty_markets) == 2:
+        assert result["new_count"] == 0
+        assert meta["newest_spoke_at"] == dashboard_module.newest_event_time_iso(old)
+
+
+def test_verified_empty_market_does_not_hide_other_market_failure(tmp_path, capsys):
+    app, cache, _ = server(tmp_path, {})
+    app.crawler = crawler([response(no_announcements()), response("blocked", 429), response("blocked", 429)])
+    result = run_round({"material-info": app.update_latest_cache}, datetime.now(mops.TAIWAN_TZ))
+    assert result["material-info"] == "partial"
+    meta = dashboard_module.load_range_cache_meta(cache)
+    assert meta["last_success_at"] == "2026-10-29T13:25:40+08:00"
+    assert meta["update_status"] == "partial"
+    logs = capsys.readouterr().out
+    assert "market=sii status=empty announcements=0" in logs
+    assert "market=otc status=failed announcements=unknown" in logs and "list.HTTP429" in logs
+
+
+def test_failed_markets_report_both_causes_and_preserve_cache(tmp_path, capsys):
+    app, cache, _ = server(tmp_path, {})
+    before = cache.read_bytes()
+    app.crawler = crawler([
+        response("secret-body", 403), requests.ConnectTimeout("secret-token"),
+        requests.ConnectTimeout("secret-token"),
+    ])
+    result = run_round({"material-info": app.update_latest_cache}, datetime.now(mops.TAIWAN_TZ))
+    assert result["material-info"].startswith("failed")
+    assert cache.read_bytes() == before
+    logs = capsys.readouterr().out
+    assert "market=sii status=failed announcements=unknown" in logs and "403" in logs
+    assert "market=otc status=failed announcements=unknown" in logs and "ConnectTimeout" in logs
+    assert "secret" not in logs
